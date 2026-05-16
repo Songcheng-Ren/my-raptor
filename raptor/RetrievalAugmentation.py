@@ -37,8 +37,8 @@ class RetrievalAugmentationConfig:
         tr_start_layer=None,
         # TreeBuilderConfig arguments
         tb_tokenizer=None,
-        tb_max_tokens=100,
-        tb_num_layers=5,
+        tb_max_tokens=2000,
+        tb_num_layers=2,
         tb_threshold=0.5,
         tb_top_k=5,
         tb_selection_mode="top_k",
@@ -203,12 +203,13 @@ class RetrievalAugmentation:
             f"Successfully initialized RetrievalAugmentation with Config {config.log_config()}"
         )
 
-    def add_documents(self, docs):
+    def add_documents(self, docs, leaf_nodes_cache_path=None):
         """
         Adds documents to the tree and creates a TreeRetriever instance.
 
         Args:
             docs (str): The input text to add to the tree.
+            leaf_nodes_cache_path (str): Optional cache path for precomputed leaf nodes.
         """
         if self.tree is not None:
             user_input = input(
@@ -218,7 +219,29 @@ class RetrievalAugmentation:
                 # self.add_to_existing(docs)
                 return
 
-        self.tree = self.tree_builder.build_from_text(text=docs)
+        self.tree = self.tree_builder.build_from_text(
+            text=docs, leaf_nodes_cache_path=leaf_nodes_cache_path
+        )
+        self.retriever = TreeRetriever(self.tree_retriever_config, self.tree)
+
+    def add_chunks(self, chunks, leaf_nodes_cache_path=None):
+        """
+        Adds a pre-chunked list of text segments to the tree.
+
+        Args:
+            chunks (List[str]): The chunk list to add to the tree.
+            leaf_nodes_cache_path (str): Optional cache path for precomputed leaf nodes.
+        """
+        if self.tree is not None:
+            user_input = input(
+                "Warning: Overwriting existing tree. Did you mean to call 'add_to_existing' instead? (y/n): "
+            )
+            if user_input.lower() == "y":
+                return
+
+        self.tree = self.tree_builder.build_from_chunks(
+            chunks=chunks, leaf_nodes_cache_path=leaf_nodes_cache_path
+        )
         self.retriever = TreeRetriever(self.tree_retriever_config, self.tree)
 
     def retrieve(

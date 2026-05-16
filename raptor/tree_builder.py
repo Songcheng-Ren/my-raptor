@@ -1,9 +1,9 @@
 import copy
+import hashlib
 import logging
 import os
+import pickle
 from abc import abstractclassmethod
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from threading import Lock
 from typing import Dict, List, Optional, Set, Tuple
 
 import openai
@@ -150,10 +150,106 @@ class TreeBuilder:
         self.summarization_model = config.summarization_model
         self.embedding_models = config.embedding_models
         self.cluster_embedding_model = config.cluster_embedding_model
+        self.leaf_embedding_batch_size = max(
+            1, int(os.environ.get("LEAF_EMBED_BATCH_SIZE", "32"))
+        )
 
         logging.info(
             f"Successfully initialized TreeBuilder with Config {config.log_config()}"
         )
+
+    def _embedding_model_signature(self):
+        signature = {}
+        for model_name, model in self.embedding_models.items():
+            signature[model_name] = {
+                "class": model.__class__.__name__,
+                "model_name": getattr(model, "model_name", None),
+            }
+        return signature
+
+    def _compute_chunks_hash(self, chunks: List[str]) -> str:
+        digest = hashlib.sha256()
+        for chunk in chunks:
+            encoded = chunk.encode("utf-8", errors="ignore")
+            digest.update(len(encoded).to_bytes(8, byteorder="big", signed=False))
+            digest.update(encoded)
+        return digest.hexdigest()
+
+    def _load_leaf_nodes_cache(self, chunks: List[str], cache_path: Optional[str]):
+        if not cache_path or not os.path.exists(cache_path):
+            return None
+
+        try:
+            with open(cache_path, "rb") as f:
+                payload = pickle.load(f)
+        except Exception as e:
+            logging.warning(f"Failed to load leaf cache {cache_path}: {e}")
+            return None
+
+        expected_hash = self._compute_chunks_hash(chunks)
+        expected_signature = self._embedding_model_signature()
+
+        if not isinstance(payload, dict):
+            logging.info("Ignoring leaf cache with unexpected format")
+            return None
+
+        if payload.get("chunks_hash") != expected_hash:
+            logging.info("Ignoring leaf cache because chunk hash changed")
+            return None
+
+        if payload.get("embedding_signature") != expected_signature:
+            logging.info("Ignoring leaf cache because embedding model signature changed")
+            return None
+
+        leaf_nodes = payload.get("leaf_nodes")
+        if not isinstance(leaf_nodes, dict):
+            logging.info("Ignoring leaf cache because leaf_nodes payload is invalid")
+            return None
+
+        logging.info(f"Loaded {len(leaf_nodes)} cached leaf nodes from {cache_path}")
+        return leaf_nodes
+
+    def _save_leaf_nodes_cache(
+        self, chunks: List[str], leaf_nodes: Dict[int, Node], cache_path: Optional[str]
+    ):
+        if not cache_path:
+            return
+
+        cache_dir = os.path.dirname(cache_path)
+        if cache_dir:
+            os.makedirs(cache_dir, exist_ok=True)
+
+        payload = {
+            "chunks_hash": self._compute_chunks_hash(chunks),
+            "embedding_signature": self._embedding_model_signature(),
+            "leaf_nodes": leaf_nodes,
+        }
+
+        with open(cache_path, "wb") as f:
+            pickle.dump(payload, f)
+
+        logging.info(f"Saved {len(leaf_nodes)} leaf nodes to cache {cache_path}")
+
+    def _create_leaf_nodes(
+        self,
+        chunks: List[str],
+        use_multithreading: bool = True,
+        leaf_nodes_cache_path: Optional[str] = None,
+    ) -> Dict[int, Node]:
+        cached_leaf_nodes = self._load_leaf_nodes_cache(chunks, leaf_nodes_cache_path)
+        if cached_leaf_nodes is not None:
+            return cached_leaf_nodes
+
+        if use_multithreading:
+            leaf_nodes = self.multithreaded_create_leaf_nodes(chunks)
+        else:
+            leaf_nodes = {}
+            for index, text in enumerate(chunks):
+                __, node = self.create_node(index, text)
+                leaf_nodes[index] = node
+
+        self._save_leaf_nodes_cache(chunks, leaf_nodes, leaf_nodes_cache_path)
+        return leaf_nodes
 
     def create_node(
         self, index: int, text: str, children_indices: Optional[Set[int]] = None
@@ -236,7 +332,7 @@ class TreeBuilder:
         return nodes_to_add
 
     def multithreaded_create_leaf_nodes(self, chunks: List[str]) -> Dict[int, Node]:
-        """Creates leaf nodes using multithreading from the given list of text chunks.
+        """Creates leaf nodes from the given list of text chunks.
 
         Args:
             chunks (List[str]): A list of text chunks to be turned into leaf nodes.
@@ -244,20 +340,45 @@ class TreeBuilder:
         Returns:
             Dict[int, Node]: A dictionary mapping node indices to the corresponding leaf nodes.
         """
-        with ThreadPoolExecutor() as executor:
-            future_nodes = {
-                executor.submit(self.create_node, index, text): (index, text)
-                for index, text in enumerate(chunks)
+        total_chunks = len(chunks)
+        embeddings_by_model = {}
+
+        for model_name, model in self.embedding_models.items():
+            logging.info(
+                f"Creating leaf embeddings for model {model_name}: 0/{total_chunks}"
+            )
+            model_embeddings = []
+            for start in range(0, total_chunks, self.leaf_embedding_batch_size):
+                batch_chunks = chunks[start:start + self.leaf_embedding_batch_size]
+                batch_embeddings = model.create_embeddings(
+                    batch_chunks, batch_size=self.leaf_embedding_batch_size
+                )
+                if len(batch_embeddings) != len(batch_chunks):
+                    raise ValueError(
+                        f"Embedding model {model_name} returned {len(batch_embeddings)} embeddings for {len(batch_chunks)} chunks"
+                    )
+                model_embeddings.extend(batch_embeddings)
+                done = min(start + len(batch_chunks), total_chunks)
+                logging.info(
+                    f"Creating leaf embeddings for model {model_name}: {done}/{total_chunks}"
+                )
+            embeddings_by_model[model_name] = model_embeddings
+
+        leaf_nodes = {}
+        for index, text in enumerate(chunks):
+            embeddings = {
+                model_name: embeddings_by_model[model_name][index]
+                for model_name in self.embedding_models
             }
-
-            leaf_nodes = {}
-            for future in as_completed(future_nodes):
-                index, node = future.result()
-                leaf_nodes[index] = node
-
+            leaf_nodes[index] = Node(text, index, set(), embeddings)
         return leaf_nodes
 
-    def build_from_text(self, text: str, use_multithreading: bool = True) -> Tree:
+    def build_from_text(
+        self,
+        text: str,
+        use_multithreading: bool = True,
+        leaf_nodes_cache_path: Optional[str] = None,
+    ) -> Tree:
         """Builds a golden tree from the input text, optionally using multithreading.
 
         Args:
@@ -270,15 +391,14 @@ class TreeBuilder:
         """
         chunks = split_text(text, self.tokenizer, self.max_tokens)
 
+        logging.info(f"Split text into {len(chunks)} chunks")
         logging.info("Creating Leaf Nodes")
 
-        if use_multithreading:
-            leaf_nodes = self.multithreaded_create_leaf_nodes(chunks)
-        else:
-            leaf_nodes = {}
-            for index, text in enumerate(chunks):
-                __, node = self.create_node(index, text)
-                leaf_nodes[index] = node
+        leaf_nodes = self._create_leaf_nodes(
+            chunks,
+            use_multithreading=use_multithreading,
+            leaf_nodes_cache_path=leaf_nodes_cache_path,
+        )
 
         layer_to_nodes = {0: list(leaf_nodes.values())}
 
@@ -292,6 +412,35 @@ class TreeBuilder:
 
         tree = Tree(all_nodes, root_nodes, leaf_nodes, self.num_layers, layer_to_nodes)
 
+        return tree
+
+    def build_from_chunks(
+        self,
+        chunks: List[str],
+        use_multithreading: bool = True,
+        leaf_nodes_cache_path: Optional[str] = None,
+    ) -> Tree:
+        """Builds a tree from a pre-chunked list of text segments."""
+        normalized_chunks = [chunk for chunk in chunks if isinstance(chunk, str) and chunk.strip()]
+
+        logging.info(f"Using {len(normalized_chunks)} precomputed chunks")
+        logging.info("Creating Leaf Nodes")
+
+        leaf_nodes = self._create_leaf_nodes(
+            normalized_chunks,
+            use_multithreading=use_multithreading,
+            leaf_nodes_cache_path=leaf_nodes_cache_path,
+        )
+
+        layer_to_nodes = {0: list(leaf_nodes.values())}
+
+        logging.info(f"Created {len(leaf_nodes)} Leaf Embeddings")
+        logging.info("Building All Nodes")
+
+        all_nodes = copy.deepcopy(leaf_nodes)
+        root_nodes = self.construct_tree(all_nodes, all_nodes, layer_to_nodes)
+
+        tree = Tree(all_nodes, root_nodes, leaf_nodes, self.num_layers, layer_to_nodes)
         return tree
 
     @abstractclassmethod

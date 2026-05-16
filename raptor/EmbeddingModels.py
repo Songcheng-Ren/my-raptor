@@ -13,6 +13,10 @@ class BaseEmbeddingModel(ABC):
     def create_embedding(self, text):
         pass
 
+    def create_embeddings(self, texts, batch_size=None):
+        _ = batch_size
+        return [self.create_embedding(text) for text in texts]
+
 
 class OpenAIEmbeddingModel(BaseEmbeddingModel):
     def __init__(self, model="text-embedding-ada-002"):
@@ -41,18 +45,35 @@ class SBertEmbeddingModel(BaseEmbeddingModel):
         self.model = AutoModel.from_pretrained(self.model_name).to(self.device)
 
     def create_embedding(self, text):
+        return self.create_embeddings([text], batch_size=1)[0]
+
+    def create_embeddings(self, texts, batch_size=None):
         import torch
         from torch.nn.functional import normalize
-        inputs = self.tokenizer(
-            text, return_tensors="pt", truncation=True, max_length=512
-        )
-        inputs = {k: v.to(self.device) for k, v in inputs.items()}
-        with torch.no_grad():
-            outputs = self.model(**inputs)
-        token_embeddings = outputs.last_hidden_state
-        input_mask_expanded = inputs["attention_mask"].unsqueeze(-1).expand(token_embeddings.size()).float()
-        sum_embeddings = (token_embeddings * input_mask_expanded).sum(dim=1)
-        sum_mask = input_mask_expanded.sum(dim=1)
-        mean_embeddings = sum_embeddings / torch.clamp(sum_mask, min=1e-9)
-        mean_embeddings = normalize(mean_embeddings, p=2, dim=1)
-        return mean_embeddings.squeeze().cpu().numpy().tolist()
+        if batch_size is None:
+            batch_size = int(os.environ.get("SBERT_BATCH_SIZE", "32"))
+
+        embeddings = []
+        for start in range(0, len(texts), batch_size):
+            batch_texts = texts[start:start + batch_size]
+            inputs = self.tokenizer(
+                batch_texts,
+                return_tensors="pt",
+                padding=True,
+                truncation=True,
+                max_length=512,
+            )
+            inputs = {k: v.to(self.device) for k, v in inputs.items()}
+            with torch.no_grad():
+                outputs = self.model(**inputs)
+            token_embeddings = outputs.last_hidden_state
+            input_mask_expanded = (
+                inputs["attention_mask"].unsqueeze(-1).expand(token_embeddings.size()).float()
+            )
+            sum_embeddings = (token_embeddings * input_mask_expanded).sum(dim=1)
+            sum_mask = input_mask_expanded.sum(dim=1)
+            mean_embeddings = sum_embeddings / torch.clamp(sum_mask, min=1e-9)
+            mean_embeddings = normalize(mean_embeddings, p=2, dim=1)
+            embeddings.extend(mean_embeddings.cpu().numpy().tolist())
+
+        return embeddings

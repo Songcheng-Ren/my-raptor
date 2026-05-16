@@ -181,9 +181,21 @@ class RAPTOR_Clustering(ClusteringAlgorithm):
         reduction_dimension: int = 10,
         threshold: float = 0.1,
         verbose: bool = False,
+        recursion_depth: int = 0,
+        max_recursion_depth: int = 8,
     ) -> List[List[Node]]:
         if tokenizer is None:
             tokenizer = tiktoken.get_encoding("cl100k_base")
+        if len(nodes) <= 1:
+            return [nodes]
+
+        if recursion_depth >= max_recursion_depth:
+            if verbose:
+                logging.info(
+                    f"Stopping reclustering at max depth {max_recursion_depth} with {len(nodes)} nodes"
+                )
+            return [nodes]
+
         # Get the embeddings from the nodes
         embeddings = np.array([node.embeddings[embedding_model_name] for node in nodes])
 
@@ -217,13 +229,29 @@ class RAPTOR_Clustering(ClusteringAlgorithm):
             if total_length > max_length_in_cluster:
                 if verbose:
                     logging.info(
-                        f"reclustering cluster with {len(cluster_nodes)} nodes"
+                        f"reclustering cluster with {len(cluster_nodes)} nodes at depth {recursion_depth + 1}"
                     )
-                node_clusters.extend(
-                    RAPTOR_Clustering.perform_clustering(
-                        cluster_nodes, embedding_model_name, max_length_in_cluster
-                    )
+                reclustered = RAPTOR_Clustering.perform_clustering(
+                    cluster_nodes,
+                    embedding_model_name,
+                    max_length_in_cluster=max_length_in_cluster,
+                    tokenizer=tokenizer,
+                    reduction_dimension=reduction_dimension,
+                    threshold=threshold,
+                    verbose=verbose,
+                    recursion_depth=recursion_depth + 1,
+                    max_recursion_depth=max_recursion_depth,
                 )
+
+                # Stop recursion if reclustering does not make progress.
+                if len(reclustered) == 1 and len(reclustered[0]) == len(cluster_nodes):
+                    if verbose:
+                        logging.info(
+                            f"Stopping reclustering due to no progress for cluster of size {len(cluster_nodes)}"
+                        )
+                    node_clusters.append(cluster_nodes)
+                else:
+                    node_clusters.extend(reclustered)
             else:
                 node_clusters.append(cluster_nodes)
 

@@ -21,6 +21,18 @@ def load_env(path=".env"):
 
 load_env()
 
+
+def configure_openai_compatible_env():
+    # Reuse OpenAI-compatible clients with the working 360 API settings.
+    if "OPENAI_API_KEY" not in os.environ and "ZHINAO_API_KEY" in os.environ:
+        os.environ["OPENAI_API_KEY"] = os.environ["ZHINAO_API_KEY"]
+
+    if "OPENAI_BASE_URL" not in os.environ and "ZHINAO_BASE_URL" in os.environ:
+        os.environ["OPENAI_BASE_URL"] = os.environ["ZHINAO_BASE_URL"]
+
+    if "MODEL_NAME" not in os.environ and "ZHINAO_MODEL" in os.environ:
+        os.environ["MODEL_NAME"] = os.environ["ZHINAO_MODEL"]
+
 # Ensure tiktoken cache directory is writable
 def ensure_tiktoken_cache():
     cache_dir = os.environ.get("TIKTOKEN_CACHE_DIR")
@@ -71,6 +83,8 @@ from raptor import RetrievalAugmentation, RetrievalAugmentationConfig, SBertEmbe
 from raptor.SummarizationModels import GPT3TurboSummarizationModel
 from raptor.QAModels import GPT3TurboQAModel
 
+configure_openai_compatible_env()
+
 if "OPENAI_API_KEY" not in os.environ and "ARK_API_KEY" in os.environ:
     os.environ["OPENAI_API_KEY"] = os.environ["ARK_API_KEY"]
 
@@ -114,6 +128,31 @@ def extract_question(example, question_fields):
             return v
     return None
 
+
+def load_text_or_chunks(path):
+    if path.lower().endswith(".json"):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            with open(path, "r") as f:
+                data = json.load(f)
+
+        if not isinstance(data, list):
+            raise ValueError("AA-LCR chunks JSON must be a list of strings")
+
+        chunks = [item for item in data if isinstance(item, str) and item.strip()]
+        if not chunks:
+            raise ValueError("AA-LCR chunks JSON is empty or contains no valid text chunks")
+        return chunks
+
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read()
+    except Exception:
+        with open(path, "r") as f:
+            return f.read()
+
 def run_dataset(name, split, limit, question_fields, context_fields):
     try:
         from datasets import load_dataset
@@ -147,9 +186,10 @@ def main():
     parser.add_argument("--question_fields", type=str, default="question,prompt,instruction,query")
     parser.add_argument("--context_fields", type=str, default="documents_text,context,text,passages,source_text")
     parser.add_argument("--aa_lcr", action="store_true")
-    parser.add_argument("--aa_lcr_merged", type=str, default=os.path.join(os.getcwd(), "local", "merged", "AA-LCR_merged.txt"))
+    parser.add_argument("--aa_lcr_merged", type=str, default=os.path.join(os.getcwd(), "aalcr_chunks.json"))
     parser.add_argument("--aa_lcr_csv", type=str, default=os.path.join(os.getcwd(), "AA-LCR", "AA-LCR_Dataset.csv"))
     parser.add_argument("--aa_lcr_limit", type=int, default=100)
+    parser.add_argument("--aa_lcr_leaf_cache", type=str, default=os.path.join(os.getcwd(), "local", "trees", "aa_lcr_leaf_nodes.pkl"))
     parser.add_argument("--out", type=str, default=os.path.join(os.getcwd(), "local", "aa_lcr_results.json"))
     parser.add_argument("--tree_cache", type=str, default=os.path.join(os.getcwd(), "local", "trees", "aa_lcr.pkl"))
     parser.add_argument("--rebuild", action="store_true")
@@ -164,21 +204,19 @@ def main():
     args = parser.parse_args()
 
     if args.aa_lcr:
-        def run_aa_lcr(merged_path, csv_path, limit, out_path, tree_cache, rebuild):
+        def run_aa_lcr(merged_path, csv_path, limit, out_path, tree_cache, rebuild, leaf_cache_path):
             use_cache = (not rebuild) and os.path.exists(tree_cache)
 
             config = build_config()
             if use_cache:
                 RA = RetrievalAugmentation(config=config, tree=tree_cache)
             else:
-                try:
-                    with open(merged_path, "r", encoding="utf-8") as f:
-                        merged_text = f.read()
-                except Exception:
-                    with open(merged_path, "r") as f:
-                        merged_text = f.read()
+                source_data = load_text_or_chunks(merged_path)
                 RA = RetrievalAugmentation(config=config)
-                RA.add_documents(merged_text)
+                if isinstance(source_data, list):
+                    RA.add_chunks(source_data, leaf_nodes_cache_path=leaf_cache_path)
+                else:
+                    RA.add_documents(source_data, leaf_nodes_cache_path=leaf_cache_path)
                 cache_dir = os.path.dirname(tree_cache)
                 if cache_dir:
                     os.makedirs(cache_dir, exist_ok=True)
@@ -224,7 +262,15 @@ def main():
                 json.dump(results, f, ensure_ascii=False, indent=2)
             print(out_path)
 
-        run_aa_lcr(args.aa_lcr_merged, args.aa_lcr_csv, args.aa_lcr_limit, args.out, args.tree_cache, args.rebuild)
+        run_aa_lcr(
+            args.aa_lcr_merged,
+            args.aa_lcr_csv,
+            args.aa_lcr_limit,
+            args.out,
+            args.tree_cache,
+            args.rebuild,
+            args.aa_lcr_leaf_cache,
+        )
     elif args.medqa:
         def run_medqa(merged_path, json_path, limit, out_path, tree_cache, rebuild, text_lines=0):
             use_cache = (not rebuild) and os.path.exists(tree_cache)
